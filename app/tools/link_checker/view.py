@@ -164,15 +164,17 @@ def build(page: ft.Page) -> ft.Control:
 
             try:
                 df = core.load_df(path)
-                img_col, prod_col = core.link_columns(df)
-                if img_col is None and prod_col is None:
-                    row.set_info("Missing columns: Image URL / Page URL", theme.BAD)
+                fields = core.link_fields(df)
+                if not fields:
+                    row.set_info("No link columns: Image URL / Page URL / Document URLs", theme.BAD)
                     row.set_status("Error", theme.BAD)
                 else:
                     row.df = df
-                    n_img = int(df[img_col].notna().sum()) if img_col else 0
-                    n_prod = int(df[prod_col].notna().sum()) if prod_col else 0
-                    row.set_info(f"{len(df)} rows  •  {n_img} image URLs  •  {n_prod} product URLs", theme.GOOD)
+                    counts = []
+                    for label, col, _out in fields:
+                        n = sum(len(core.split_links(v)) for v in df[col])
+                        counts.append(f"{n} {label.lower()} links")
+                    row.set_info(f"{len(df)} rows  •  " + "  •  ".join(counts), theme.GOOD)
                     row.set_status("Ready", theme.GOOD)
             except Exception as ex:
                 row.set_info(f"Could not read: {str(ex)[:60]}", theme.BAD)
@@ -299,7 +301,7 @@ def build(page: ft.Page) -> ft.Control:
             ft.Text("Step 1 — Add your files", weight=ft.FontWeight.BOLD, color=theme.TEXT),
             ft.Row(
                 [
-                    ft.Text("CSV or Excel  •  needs an Image URL and/or Page URL column",
+                    ft.Text("CSV or Excel  •  checks Image, Page, Document, Resource and Update URL columns",
                             size=11, color=theme.MUTED),
                     ft.Button(
                         "+ Add Files", icon=ft.Icons.ADD, bgcolor=theme.ACCENT, color="white",

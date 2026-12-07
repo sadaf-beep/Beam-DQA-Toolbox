@@ -6,6 +6,7 @@ reused on its own.
 """
 
 import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -134,98 +135,164 @@ def load_df(path: str) -> pd.DataFrame:
         raise ValueError(f"Unsupported file type: {ext}")
 
 
-def link_columns(df):
-    """(image column, product page column) — either may be None. Accepts the
-    Studio export's "Image URL" / "Page URL" and older "Image Url" /
-    "product_url" headers."""
+# Every link column the checker looks at: (label, Columns attribute, report
+# column). Missing columns are simply skipped.
+LINK_FIELDS = [
+    ("Image", "image", "Image 404"),
+    ("Product", "url", "Product 404"),
+    ("Document", "doc_urls", "Document 404"),
+    ("Resource", "resource_urls", "Resource 404"),
+    ("Update", "update_urls", "Update 404"),
+]
+
+# Cell values that mean "no link here".
+EMPTY_MARKERS = {"", "-", "--", "n/a", "na", "none", "null"}
+
+# One cell can hold several links. Split on ";" or a new line always, and on
+# "," only when a new link follows it — a comma can sit inside a real URL.
+_SPLIT = re.compile(r"\s*(?:[;\r\n]+|,(?=\s*(?:https?://|www\.)))\s*")
+
+
+def split_links(cell) -> list:
+    """All the links in one cell, in order, without blanks or "--"."""
+    text = clean(cell)
+    if text.lower() in EMPTY_MARKERS:
+        return []
+    if text.startswith("data:"):  # an embedded image — its ";" isn't a separator
+        return [text]
+    return [p for p in _SPLIT.split(text) if p.strip().lower() not in EMPTY_MARKERS]
+
+
+def link_fields(df) -> list:
+    """[(label, column name, report column)] for the link columns this file has."""
     cols = Columns(df)
-    return cols.image, cols.url
+    return [(label, getattr(cols, attr), out) for label, attr, out in LINK_FIELDS
+            if getattr(cols, attr)]
+
+
+def cell_status(urls: list, results: dict) -> str:
+    """One status for a cell. A single link keeps its plain label; a cell with
+    several links names every link that isn't OK, so the bad one is easy to find."""
+    if not urls:
+        return "--"
+    if len(urls) == 1:
+        return results[urls[0]]
+    bad = [(u, results[u]) for u in urls if "BROKEN" in results[u] or "REVIEW" in results[u]]
+    if not bad:
+        return f"OK (all {len(urls)} links)"
+    good = len(urls) - len(bad)
+    return f"{good} of {len(urls)} OK; " + "; ".join(f"{label}: {u}" for u, label in bad)
+
+
+def _plan(df):
+    """The links to check: per-row cells and the set of unique URLs."""
+    fields = link_fields(df)
+    cells = {}  # (row position, report column) -> [urls]
+    for i in range(len(df)):
+        for _label, col, out in fields:
+            cells[(i, out)] = split_links(df[col].iloc[i])
+    return fields, cells
+
+
+def _check_unique(urls, session, executor, results: dict, on_done, stop=None) -> bool:
+    """Checks each unique URL once (the same image or PDF is often shared by
+    many rows), filling `results` {url: label} and calling on_done(url) as each
+    finishes. Returns False if stopped; unchecked URLs get NOT_CHECKED."""
+    futures = {executor.submit(check_url, session, u): u for u in urls}
+    stopped = False
+    try:
+        for fut in as_completed(futures):
+            if stop is not None and stop.is_set():
+                stopped = True
+                break
+            u = futures[fut]
+            results[u] = fut.result()[0]
+            on_done(u)
+    finally:
+        for f in futures:
+            f.cancel()
+    for u in urls:
+        results.setdefault(u, NOT_CHECKED)
+    return not stopped
+
+
+def _problem_masks(df_out, report_cols):
+    def has(word):
+        mask = pd.Series(False, index=df_out.index)
+        for c in report_cols:
+            mask |= df_out[c].str.contains(word, na=False)
+        return mask
+    broken = has("BROKEN")
+    return broken, has("REVIEW") & ~broken
 
 
 def check_file(path: str, session: requests.Session, executor: ThreadPoolExecutor,
                 progress_callback, log_callback, stop=None):
     """
-    Checks all image + product page links in a file using the shared
-    session/executor passed in.
+    Checks every link column in a file (image, product page, documents,
+    resources, updates) using the shared session/executor passed in. A cell
+    may hold several links separated by ";" or ","; each is checked.
 
     Returns (broken_df, review_df, total_rows, total_broken, total_review).
-    broken_df contains only confirmed-dead rows (404/410/unreachable);
-    review_df contains rows with an ambiguous response (needs login, still
-    rate-limited after retry, server error, etc.) that isn't confidently
-    broken. Both have two extra columns: 'Image 404' and 'Product 404'.
+    broken_df contains rows with at least one confirmed-dead link; review_df
+    contains rows with an ambiguous response (needs login, still rate-limited
+    after retry, server error, etc.) but nothing confirmed dead. Both carry a
+    status column per link column ('Image 404', 'Document 404', ...).
 
     `stop` is an optional threading.Event: once set, links not yet checked
     are cancelled and labelled NOT_CHECKED (which lands them in review_df).
     """
     df = load_df(path)
-
-    img_col, prod_col = link_columns(df)
-    if img_col is None and prod_col is None:
-        raise ValueError(f'Missing columns: Image URL / Page URL\nFound: {", ".join(df.columns)}')
+    fields, cells = _plan(df)
+    if not fields:
+        raise ValueError("No link columns found (Image URL, Page URL, Document URLs, ...)\n"
+                         f"Found: {', '.join(map(str, df.columns))}")
 
     total = len(df)
-    img_res = [""] * total
-    prod_res = [""] * total
-    done_count = 0
     name_col = Columns(df).name
+    results = {}
 
-    tasks = []
-    for i in range(total):
-        img = clean(df[img_col].iloc[i]) if img_col else ""
-        prod = clean(df[prod_col].iloc[i]) if prod_col else ""
-        tasks.append((i, "image", img))
-        tasks.append((i, "product", prod))
+    # Which rows wait on which URL, so a row is reported once all its links are in.
+    row_urls = [set() for _ in range(total)]
+    for (i, _out), urls in cells.items():
+        row_urls[i].update(urls)
+    url_rows = {}
+    for i, urls in enumerate(row_urls):
+        for u in urls:
+            url_rows.setdefault(u, []).append(i)
+    pending = [len(u) for u in row_urls]
+    done = {"rows": sum(1 for n in pending if n == 0)}
+    log_callback(f"{sum(len(u) for u in cells.values())} links, "
+                 f"{len(url_rows)} unique to check", "dim")
+    if total:
+        progress_callback(int(done["rows"] / total * 100), done["rows"], total)
 
-    futures = {executor.submit(check_url, session, t[2]): t for t in tasks}
-    for fut in as_completed(futures):
-        if stop is not None and stop.is_set():
-            for f, (idx, ctype, _) in futures.items():
-                if not f.done():
-                    f.cancel()
-                    if ctype == "image":
-                        img_res[idx] = NOT_CHECKED
-                    else:
-                        prod_res[idx] = NOT_CHECKED
-            log_callback("Stopped — remaining links were not checked", "warn")
-            break
-        idx, ctype, _ = futures[fut]
-        label, _broken = fut.result()
-
-        if ctype == "image":
-            img_res[idx] = label
-        else:
-            prod_res[idx] = label
-
-        if img_res[idx] != "" and prod_res[idx] != "":
-            done_count += 1
-            pct = int(done_count / total * 100)
-            progress_callback(pct, done_count, total)
-
-            name = clean(df[name_col].iloc[idx])[:40] if name_col else f"Row {idx + 1}"
-            for col_label, res in (("Image", img_res[idx]), ("Product", prod_res[idx])):
+    def on_done(url):
+        for i in url_rows[url]:
+            pending[i] -= 1
+            if pending[i]:
+                continue
+            done["rows"] += 1
+            progress_callback(int(done["rows"] / total * 100), done["rows"], total)
+            name = clean(df[name_col].iloc[i])[:40] if name_col else f"Row {i + 1}"
+            for label, _col, out in fields:
+                res = cell_status(cells[(i, out)], results)
                 if "BROKEN" in res:
-                    log_callback(f"[{idx + 1}] {name} — {col_label}: {res}", "bad")
+                    log_callback(f"[{i + 1}] {name} — {label}: {res}", "bad")
                 elif "REVIEW" in res:
-                    log_callback(f"[{idx + 1}] {name} — {col_label}: {res}", "warn")
+                    log_callback(f"[{i + 1}] {name} — {label}: {res}", "warn")
+
+    if not _check_unique(list(url_rows), session, executor, results, on_done, stop):
+        log_callback("Stopped — remaining links were not checked", "warn")
 
     df_out = df.copy()
-    df_out["Image 404"] = img_res
-    df_out["Product 404"] = prod_res
+    report_cols = [out for _l, _c, out in fields]
+    for out in report_cols:
+        df_out[out] = [cell_status(cells[(i, out)], results) for i in range(total)]
 
-    broken_mask = (
-        df_out["Image 404"].str.contains("BROKEN", na=False)
-        | df_out["Product 404"].str.contains("BROKEN", na=False)
-    )
-    review_mask = (
-        df_out["Image 404"].str.contains("REVIEW", na=False)
-        | df_out["Product 404"].str.contains("REVIEW", na=False)
-    ) & ~broken_mask
-
-    broken_df = df_out[broken_mask].copy()
-    review_df = df_out[review_mask].copy()
-    total_broken = int(broken_mask.sum())
-    total_review = int(review_mask.sum())
-    return broken_df, review_df, total, total_broken, total_review
+    broken_mask, review_mask = _problem_masks(df_out, report_cols)
+    return (df_out[broken_mask].copy(), df_out[review_mask].copy(), total,
+            int(broken_mask.sum()), int(review_mask.sum()))
 
 
 # ── Pipeline entry point ────────────────────────────────────
@@ -234,63 +301,60 @@ def check_file(path: str, session: requests.Session, executor: ThreadPoolExecuto
 
 NAME = "Link Check"
 
+# Pipeline result key per report column.
+_RESULT_KEYS = {"Image 404": "image_status", "Product 404": "product_status",
+                "Document 404": "document_status", "Resource 404": "resource_status",
+                "Update 404": "update_status"}
+_NOTE_NAMES = {"Product": "Product URL"}
+
 
 def missing_columns(df) -> list:
-    cols = Columns(df)
-    if cols.image is None and cols.url is None:
-        return ["Image URL or Page URL"]
+    if not link_fields(df):
+        return ["Image URL, Page URL or Document URLs"]
     return []
 
 
 def run(df, log, progress=None, stop=None) -> dict:
-    cols = Columns(df)
     rows = list(df[ROW_COL])
-    img = {r: "" for r in rows}
-    prod = {r: "" for r in rows}
+    fields, cells = _plan(df)
+    urls = list(dict.fromkeys(u for us in cells.values() for u in us))
+    results = {}
+    count = {"done": 0}
 
-    tasks = []
-    for _, row in df.iterrows():
-        if cols.image:
-            tasks.append((row[ROW_COL], "image", clean(row.get(cols.image))))
-        if cols.url:
-            tasks.append((row[ROW_COL], "product", clean(row.get(cols.url))))
+    def on_done(_url):
+        count["done"] += 1
+        if progress and (count["done"] % 25 == 0 or count["done"] == len(urls)):
+            progress(count["done"], len(urls))
 
     session, executor = new_session(), new_executor()
     try:
-        futures = {executor.submit(check_url, session, t[2]): t for t in tasks}
-        for done, fut in enumerate(as_completed(futures), 1):
-            if stop is not None and stop.is_set():
-                for f, (row, kind, _) in futures.items():
-                    if not f.done():
-                        f.cancel()
-                        (img if kind == "image" else prod)[row] = NOT_CHECKED
-                log("Stopped — remaining links were not checked", "warn")
-                break
-            row, kind, _ = futures[fut]
-            label, _broken = fut.result()
-            (img if kind == "image" else prod)[row] = label
-            if progress and (done % 25 == 0 or done == len(tasks)):
-                progress(done, len(tasks))
+        if not _check_unique(urls, session, executor, results, on_done, stop):
+            log("Stopped — remaining links were not checked", "warn")
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
         session.close()
 
-    results = {}
-    for r in rows:
-        parts = [f"{name}: {res}" for name, res in (("Image", img[r]), ("Product URL", prod[r]))
-                 if "BROKEN" in res or "REVIEW" in res]
-        labels = img[r] + prod[r]
+    out = {}
+    for i, r in enumerate(rows):
+        statuses = {key: "" for key in _RESULT_KEYS.values()}
+        parts, any_link = [], False
+        for label, _col, col_out in fields:
+            res = cell_status(cells[(i, col_out)], results)
+            statuses[_RESULT_KEYS[col_out]] = res
+            any_link = any_link or bool(cells[(i, col_out)])
+            if "BROKEN" in res or "REVIEW" in res:
+                parts.append(f"{_NOTE_NAMES.get(label, label)}: {res}")
+        labels = " ".join(statuses.values())
         if "BROKEN" in labels:
             status = "Broken"
         elif "REVIEW" in labels:
             status = "Review"
-        elif not img[r].strip("-") and not prod[r].strip("-"):
+        elif not any_link:
             status = "Skip"
-            parts = ["No image or product URL"]
+            parts = ["No links to check"]
         else:
             status = "Pass"
-        results[r] = {"image_status": img[r], "product_status": prod[r],
-                      "qa_status": status, "qa_note": " | ".join(parts)}
-    broken = sum(1 for v in results.values() if v["qa_status"] == "Broken")
+        out[r] = {**statuses, "qa_status": status, "qa_note": " | ".join(parts)}
+    broken = sum(1 for v in out.values() if v["qa_status"] == "Broken")
     log(f"{broken} product(s) with broken links", "bad" if broken else "ok")
-    return results
+    return out

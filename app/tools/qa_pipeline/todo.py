@@ -73,6 +73,12 @@ def _links(r):
     if "BROKEN" in image:
         out.append((MEDIUM, f"Image link is broken ({image})", "Every product needs a working image",
                     "Copy a new image address from the product page (or use the manufacturer logo)"))
+    for key, what in (("document_status", "Document"), ("resource_status", "Resource"),
+                      ("update_status", "Update")):
+        res = str(r.get(key, ""))
+        if "BROKEN" in res:
+            out.append((MEDIUM, f"{what} link is broken ({res})", f"{what} links must work",
+                        f"Find the current {what.lower()} link and update {what} URLs"))
     if not out and _s(r) == "review":
         out.append((LOW, "Link gave an unusual response", "Product page and image must work",
                     f"Open the link and check it. {_n(r)}"))

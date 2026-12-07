@@ -74,8 +74,8 @@ A window opens with a "Toolbox" home screen.
 
 ### Link Checker
 
-1. **Add Files** — pick one or more CSV/Excel files (needs an `Image URL`
-   and/or `Page URL` column).
+1. **Add Files** — pick one or more CSV/Excel files (checks `Image URL`, `Page URL`,
+   `Document URLs`, `Resource URLs` and `Update URLs` — any it finds; a cell can hold several links separated by `;` or `,`).
 2. **Choose Folder** — pick where the results should be saved.
 3. **Run Checker** — checks all files in parallel; only broken links are
    logged and saved. Each input file gets its own
