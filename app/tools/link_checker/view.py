@@ -256,7 +256,7 @@ def build(page: ft.Page) -> ft.Control:
             row.done = True
             row.set_status("Error", theme.BAD)
             row.set_progress(0)
-            log(f"  {fname}: {ex}", "bad")
+            log(f"  {fname}: stopped with an error, nothing was saved — {ex}", "bad")
 
         refresh_summary()
 
@@ -265,8 +265,15 @@ def build(page: ft.Page) -> ft.Control:
             running["value"] = False
             stop_button.visible = False
             check_ready()
-            log(f"\nAll files complete! Results saved to: {save_dir['path']}\n", "ok")
-            page.open(ft.SnackBar(ft.Text(f"All {len(valid)} file(s) checked — results in {save_dir['path']}")))
+            failed = [r for r in valid if r.error]
+            if failed:
+                msg = (f"{len(failed)} of {len(valid)} file(s) stopped with an error and were "
+                       "not saved — see the log above")
+                log(f"\n{msg}\n", "bad")
+            else:
+                msg = f"All {len(valid)} file(s) checked — results in {save_dir['path']}"
+                log(f"\nAll files complete! Results saved to: {save_dir['path']}\n", "ok")
+            page.open(ft.SnackBar(ft.Text(msg)))
         page.update()
 
     def run_all(e=None):
@@ -289,6 +296,7 @@ def build(page: ft.Page) -> ft.Control:
 
         for row in valid:
             row.done = False
+            row.error = None
             row.set_status("Running…", theme.ACCENT)
             row.set_progress(0)
             threading.Thread(target=run_file, args=(row,), daemon=True).start()

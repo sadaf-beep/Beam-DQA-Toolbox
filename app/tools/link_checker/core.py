@@ -71,6 +71,18 @@ def _classify(code: int):
     return (f"REVIEW ({code})", False)
 
 
+_FILE_EXT = re.compile(r"\.(pdf|docx?|xlsx?|pptx?|zip|jpe?g|png|gif|webp|txt)$", re.IGNORECASE)
+
+
+def _looks_like_address(text: str) -> bool:
+    """For text with no http:// — is it something like "www.site.com/x" rather
+    than a file name ("manual.pdf") or a stray word?"""
+    if re.search(r"\s", text):
+        return False
+    host = text.split("/", 1)[0]
+    return "." in host and not _FILE_EXT.search(host) and not host.startswith(".")
+
+
 def check_url(session: requests.Session, url: str, timeout: int = TIMEOUT):
     """Returns (status_label, is_broken). Tries HEAD first (cheaper), falls
     back to GET if the server rejects HEAD or the HEAD request itself fails.
@@ -81,9 +93,18 @@ def check_url(session: requests.Session, url: str, timeout: int = TIMEOUT):
         return ("--", False)
 
     url = url.strip()
-    if url.startswith("data:"):
+    low = url.lower()
+    if low.startswith("data:"):
         return ("OK (embedded image)", False)
-    if not url.startswith(("http://", "https://")):
+    if low.startswith("file:"):
+        return ("BROKEN - Not a web link (file on someone's computer)", True)
+    if low.startswith("ftp://"):
+        return ("REVIEW - FTP link, check by hand", False)
+    if url.startswith("//"):
+        url = "https:" + url
+    elif not low.startswith(("http://", "https://")):
+        if not _looks_like_address(url):
+            return ("BROKEN - Not a valid web address", True)
         url = "https://" + url
 
     headers = {"User-Agent": USER_AGENT}
@@ -117,6 +138,11 @@ def check_url(session: requests.Session, url: str, timeout: int = TIMEOUT):
         return ("BROKEN - Timed out", True)
     except requests.exceptions.RequestException as e:
         return (f"BROKEN - {str(e)[:40]}", True)
+    except Exception:
+        # Text that isn't a web address at all (e.g. a bare file name) can make
+        # the request library raise its own errors. One bad cell must never
+        # stop the whole run.
+        return ("BROKEN - Not a valid web address", True)
 
 
 def load_df(path: str) -> pd.DataFrame:
@@ -148,9 +174,11 @@ LINK_FIELDS = [
 # Cell values that mean "no link here".
 EMPTY_MARKERS = {"", "-", "--", "n/a", "na", "none", "null"}
 
-# One cell can hold several links. Split on ";" or a new line always, and on
-# "," only when a new link follows it — a comma can sit inside a real URL.
-_SPLIT = re.compile(r"\s*(?:[;\r\n]+|,(?=\s*(?:https?://|www\.)))\s*")
+# One cell can hold several links. Split on a new line always, and on ";" or
+# "," only when a new link follows — both can sit inside a real URL (image
+# options like ";maxHeight=2000", or "&otilde;" in a file name).
+_LINK_START = r"(?:[a-z][a-z0-9+.-]*://|www\.|//)"
+_SPLIT = re.compile(r"\s*(?:[\r\n]+|[;,](?=\s*" + _LINK_START + r"))\s*", re.IGNORECASE)
 
 
 def split_links(cell) -> list:
@@ -206,7 +234,10 @@ def _check_unique(urls, session, executor, results: dict, on_done, stop=None) ->
                 stopped = True
                 break
             u = futures[fut]
-            results[u] = fut.result()[0]
+            try:
+                results[u] = fut.result()[0]
+            except Exception as e:  # safety net — never lose a whole run to one link
+                results[u] = f"REVIEW - check failed ({str(e)[:40]})"
             on_done(u)
     finally:
         for f in futures:
